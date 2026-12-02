@@ -305,6 +305,8 @@ class AnisetteService {
 		scope(exit) socket.close();
 
 		auto requestUUID = randomUUID().toString(); // Assign a random UUID to the request to make it easier to track.
+		string stage = "waiting_for_identifier";
+		scope(exit) log.infoF!"[%s] provisioning stage=%s"(requestUUID, stage);
 		log.infoF!"[<< %s] anisette-v3 /v3/provisionSession connected."(requestUUID);
 
 		JSONValue giveIdentifier = [
@@ -339,7 +341,7 @@ class AnisetteService {
 			return;
 		}
 
-		log.infoF!("[<< %s] Correct identifier (%s).")(requestUUID, identifier);
+		stage = "initializing_adi";
 
 		GC.disable(); // garbage collector can deallocate ADI parts since it can't find the pointers.
 		scope(exit) {
@@ -362,6 +364,7 @@ class AnisetteService {
 		];
 		log.infoF!"[>> %s] Okay asking for spim now."(requestUUID);
 
+		stage = "waiting_for_spim";
 		socket.send(response.toString(JSONOptions.doNotEscapeSlashes));
 
 		if (!socket.waitForData(timeout)) {
@@ -377,6 +380,7 @@ class AnisetteService {
 		try {
 			auto res = parseJSON(socket.receiveText());
 
+			stage = "deriving_cpim";
 			string spim = res["spim"].str();
 			log.infoF!"[<< %s] Received SPIM."(requestUUID);
 			auto cpimAndCo = adi.startProvisioning(-2, Base64.decode(spim));
@@ -390,6 +394,7 @@ class AnisetteService {
 			log.infoF!"[>> %s] Okay gimme ptm tk."(requestUUID);
 
 			socket.send(response.toString(JSONOptions.doNotEscapeSlashes));
+			stage = "waiting_for_ptm_and_tk";
 		} catch (Exception ex) {
 			JSONValue error = [
 				"result": "StartProvisioningError",
@@ -412,6 +417,7 @@ class AnisetteService {
 
 		try {
 			auto res = parseJSON(socket.receiveText());
+			stage = "finalizing_adi";
 			string ptm = res["ptm"].str();
 			string tk = res["tk"].str();
 			log.infoF!"[<< %s] Received PTM and TK."(requestUUID);
@@ -439,6 +445,7 @@ class AnisetteService {
 
 		log.infoF!"[>> %s] Okay all right here is your provisioning data."(requestUUID);
 		socket.send(response.toString(JSONOptions.doNotEscapeSlashes));
+		stage = "complete";
 	}
 }
 
