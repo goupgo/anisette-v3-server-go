@@ -268,11 +268,11 @@ class AnisetteService {
 		string tmpProvisioningPath;
 		try {
 			import std.uuid;
-			auto json = req.json();
+			auto json = cast(JSONValue) req.json();
 			log.infoF!"id=%s stage=get_headers_received %s %s"(
 				id, fieldShape(json, "identifier"), fieldShape(json, "adi_pb"));
-			ubyte[] identifierBytes = Base64.decode(json["identifier"].to!string());
-			ubyte[] adi_pb = Base64.decode(json["adi_pb"].to!string());
+			ubyte[] identifierBytes = Base64.decode(json["identifier"].str());
+			ubyte[] adi_pb = Base64.decode(json["adi_pb"].str());
 			identifier = UUID(identifierBytes[0..16]).toString();
 			tmpProvisioningPath = provisioningPath.buildPath(randomUUID().toString());
 
@@ -306,7 +306,7 @@ class AnisetteService {
 		} catch (Throwable t) {
 			JSONValue error = [
 				"result": "GetHeadersError",
-				"message": t.msg.indexOf("-45061") >= 0 ? "ADI error -45061" : "Unable to produce Anisette headers"
+				"message": t.msg.canFind("-45061") ? "ADI error -45061" : "Unable to produce Anisette headers"
 			];
 			res.headers["Implementation-Version"] = brandingCode;
 			log.infoF!"id=%s stage=get_headers_failed http_status=200"(id);
