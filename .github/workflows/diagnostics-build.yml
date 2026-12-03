@@ -1,0 +1,30 @@
+name: Build private Anisette diagnostics
+
+on:
+  push:
+    branches: [private-anisette-diagnostics]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and verify diagnostic image
+        run: |
+          docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "private-anisette:$GITHUB_SHA" .
+          docker run --rm --network none "private-anisette:$GITHUB_SHA" --help | grep -F -- --v3-only
+          printf '%s\n' "$GITHUB_SHA" > source-commit.txt
+          docker save "private-anisette:$GITHUB_SHA" | gzip -n > private-anisette-linux-amd64.tar.gz
+          sha256sum private-anisette-linux-amd64.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: private-anisette-linux-amd64
+          path: |
+            private-anisette-linux-amd64.tar.gz
+            source-commit.txt
+            SHA256SUMS

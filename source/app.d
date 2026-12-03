@@ -29,6 +29,7 @@ import slf4d;
 import slf4d: Logger;
 import slf4d.default_provider;
 
+import diagnostics;
 import provision;
 import provision.androidlibrary;
 
@@ -64,6 +65,7 @@ int main(string[] args) {
 	long timeoutMsecs = 3000;
 
 	bool skipServerStartup = false;
+	bool v3Only = false;
 
 	auto helpInformation = getopt(
 		args,
@@ -73,6 +75,7 @@ int main(string[] args) {
 		"timeout", format!"Timeout duration for Anisette V3 in milliseconds (default: %d)"(timeoutMsecs), &timeoutMsecs,
 		"private-key", "Path to the PEM-formatted private key file for HTTPS support (requires --cert-chain)", &privateKeyPath,
 		"cert-chain", "Path to the PEM-formatted certificate chain file for HTTPS support (requires --private-key)", &certificateChainPath,
+		"v3-only", "Disable v1 endpoints and the v1 Apple provisioning request on startup.", &v3Only,
 		"skip-server-startup", "If provided the server will skip HTTP binding and instead execute only initial configuration (if needed).", &skipServerStartup,
 	);
 
@@ -130,33 +133,35 @@ int main(string[] args) {
 		file.write(SSCPath, apk.expand(dir["lib/" ~ architectureIdentifier ~ "/libstoreservicescore.so"]));
 	}
 
-	// Initializing ADI and machine if it has not already been made.
-	v1Device = new Device(configurationPath.buildPath("device.json"));
-	v1Adi = new ADI(libraryPath);
-	v1Adi.provisioningPath = configurationPath;
+	if (!v3Only) {
+		// Initializing ADI and machine if it has not already been made.
+		v1Device = new Device(configurationPath.buildPath("device.json"));
+		v1Adi = new ADI(libraryPath);
+		v1Adi.provisioningPath = configurationPath;
 
-	if (!v1Device.initialized) {
-		log.info("Creating machine... ");
+		if (!v1Device.initialized) {
+			log.info("Creating machine... ");
 
-		import std.random;
-		import std.range;
-		v1Device.serverFriendlyDescription = clientInfo;
-		v1Device.uniqueDeviceIdentifier = randomUUID().toString().toUpper();
-		v1Device.adiIdentifier = (cast(ubyte[]) rndGen.take(2).array()).toHexString().toLower();
-		v1Device.localUserUUID = (cast(ubyte[]) rndGen.take(8).array()).toHexString().toUpper();
+			import std.random;
+			import std.range;
+			v1Device.serverFriendlyDescription = clientInfo;
+			v1Device.uniqueDeviceIdentifier = randomUUID().toString().toUpper();
+			v1Device.adiIdentifier = (cast(ubyte[]) rndGen.take(2).array()).toHexString().toLower();
+			v1Device.localUserUUID = (cast(ubyte[]) rndGen.take(8).array()).toHexString().toUpper();
 
-		log.info("Machine creation done!");
-	}
+			log.info("Machine creation done!");
+		}
 
-	v1Adi.identifier = v1Device.adiIdentifier;
-	if (!v1Adi.isMachineProvisioned(dsId)) {
-		log.info("Machine requires provisioning... ");
+		v1Adi.identifier = v1Device.adiIdentifier;
+		if (!v1Adi.isMachineProvisioned(dsId)) {
+			log.info("Machine requires provisioning... ");
 
-		try {
-			ProvisioningSession provisioningSession = new ProvisioningSession(v1Adi, v1Device);
-			provisioningSession.provision(dsId);
-			log.info("Provisioning done!");
-		} catch (Exception) {}
+			try {
+				ProvisioningSession provisioningSession = new ProvisioningSession(v1Adi, v1Device);
+				provisioningSession.provision(dsId);
+				log.info("Provisioning done!");
+			} catch (Exception) {}
+		}
 	}
 
 	if (skipServerStartup) {
@@ -167,7 +172,7 @@ int main(string[] args) {
 	// Create the router that will map the incoming requests to request handlers
 	auto router = new URLRouter();
 	// Register SampleService as a web service
-	router.registerWebInterface(new AnisetteService());
+	router.registerWebInterface(new AnisetteService(v3Only));
 
 	// Start up the HTTP server.
 	auto settings = new HTTPServerSettings;
@@ -186,12 +191,23 @@ int main(string[] args) {
 }
 
 class AnisetteService {
+	private bool v3Only;
+
+	this(bool v3Only) {
+		this.v3Only = v3Only;
+	}
+
 	@method(HTTPMethod.GET)
 	@path("/")
 	void handleV1Request(HTTPServerRequest req, HTTPServerResponse res) {
 		import std.datetime.systime;
 		import std.datetime.timezone;
 		import core.time;
+		if (v3Only) {
+			res.statusCode = HTTPStatus.notFound;
+			res.writeBody("Not found", "text/plain");
+			return;
+		}
 		auto log = getLogger();
 		log.info("[<<] anisette-v1 request");
 		auto time = Clock.currTime();
@@ -222,14 +238,15 @@ class AnisetteService {
 
 		res.headers["Implementation-Version"] = brandingCode;
 		res.writeBody(responseJson.toString(JSONOptions.doNotEscapeSlashes), "application/json");
-		log.infoF!"[>>] 200 OK %s"(responseJson);
+		log.info("Anisette v1 response sent");
 	}
 
 	@method(HTTPMethod.GET)
 	@path("/v3/client_info")
 	void getClientInfo(HTTPServerRequest req, HTTPServerResponse res) {
 		auto log = getLogger();
-		log.info("[<<] anisette-v3 /v3/client_info");
+		auto id = diagnosticId("X-iLoader-Diagnostic" in req.headers ? req.headers["X-iLoader-Diagnostic"] : "");
+		log.infoF!"id=%s stage=client_info path=/v3/client_info"(id);
 		JSONValue responseJson = [
 			"client_info": clientInfo,
 			"user_agent": "akd/1.0 CFNetwork/808.1.4"
@@ -237,26 +254,27 @@ class AnisetteService {
 
 		res.headers["Implementation-Version"] = brandingCode;
 		res.writeBody(responseJson.toString(JSONOptions.doNotEscapeSlashes), "application/json");
+		log.infoF!"id=%s stage=client_info_sent http_status=200 %s %s"(
+			id, fieldShape(responseJson, "client_info"), fieldShape(responseJson, "user_agent"));
 	}
 
 	@method(HTTPMethod.POST)
 	@path("/v3/get_headers")
 	void getHeaders(HTTPServerRequest req, HTTPServerResponse res) {
 		auto log = getLogger();
-		log.info("[<<] anisette-v3 /v3/get_headers");
+		auto id = diagnosticId("X-iLoader-Diagnostic" in req.headers ? req.headers["X-iLoader-Diagnostic"] : "");
+		log.infoF!"id=%s stage=get_headers path=/v3/get_headers"(id);
 		string identifier = "(null)";
 		string tmpProvisioningPath;
 		try {
 			import std.uuid;
 			auto json = req.json();
+			log.infoF!"id=%s stage=get_headers_received %s %s"(
+				id, fieldShape(json, "identifier"), fieldShape(json, "adi_pb"));
 			ubyte[] identifierBytes = Base64.decode(json["identifier"].to!string());
 			ubyte[] adi_pb = Base64.decode(json["adi_pb"].to!string());
 			identifier = UUID(identifierBytes[0..16]).toString();
-			tmpProvisioningPath = provisioningPath.buildPath(identifier);
-
-			if (file.exists(tmpProvisioningPath)) {
-				file.rmdirRecurse(tmpProvisioningPath);
-			}
+			tmpProvisioningPath = provisioningPath.buildPath(randomUUID().toString());
 
 			file.mkdirRecurse(tmpProvisioningPath);
 			file.write(tmpProvisioningPath.buildPath("adi.pb"), adi_pb);
@@ -282,14 +300,16 @@ class AnisetteService {
 			];
 			res.headers["Implementation-Version"] = brandingCode;
 			res.writeBody(response.toString(JSONOptions.doNotEscapeSlashes), "application/json");
-			log.info("[>>] anisette-v3 /v3/get_headers OK.");
+			log.infoF!"id=%s stage=get_headers_sent http_status=200 %s %s %s"(
+				id, fieldShape(response, "X-Apple-I-MD"), fieldShape(response, "X-Apple-I-MD-M"),
+				fieldShape(response, "X-Apple-I-MD-RINFO"));
 		} catch (Throwable t) {
 			JSONValue error = [
 				"result": "GetHeadersError",
-				"message": typeid(t).name ~ ": " ~ t.msg
+				"message": t.msg.indexOf("-45061") >= 0 ? "ADI error -45061" : "Unable to produce Anisette headers"
 			];
 			res.headers["Implementation-Version"] = brandingCode;
-			log.info("[>>] anisette-v3 /v3/get_headers error.");
+			log.infoF!"id=%s stage=get_headers_failed http_status=200"(id);
 			res.writeBody(error.toString(JSONOptions.doNotEscapeSlashes), "application/json");
 		} finally {
 			if (file.exists(tmpProvisioningPath)) {
@@ -307,10 +327,11 @@ class AnisetteService {
 		auto requestUUID = randomUUID().toString(); // Assign a random UUID to the request to make it easier to track.
 		string stage = "waiting_for_identifier";
 		scope(exit) log.infoF!"[%s] provisioning stage=%s"(requestUUID, stage);
-		log.infoF!"[<< %s] anisette-v3 /v3/provisionSession connected."(requestUUID);
+		log.infoF!"id=%s stage=socket_connected path=/v3/provisioning_session http_status=101"(requestUUID);
 
 		JSONValue giveIdentifier = [
-			"result": "GiveIdentifier"
+			"result": "GiveIdentifier",
+			"diagnostic_id": requestUUID
 		];
 		socket.send(giveIdentifier.toString(JSONOptions.doNotEscapeSlashes));
 
@@ -328,15 +349,15 @@ class AnisetteService {
 		try {
 			auto res = parseJSON(socket.receiveText());
 			ubyte[] requestedIdentifier = Base64.decode(res["identifier"].str());
-			log.infoF!"[>> %s] Got it."(requestUUID);
+			log.infoF!"id=%s stage=identifier_received %s"(requestUUID, fieldShape(res, "identifier"));
 
 			identifier = UUID(requestedIdentifier[0..16]).toString();
-		} catch (Exception ex) {
+		} catch (Exception) {
 			JSONValue response = [
 				"result": "InvalidIdentifier"
 			];
 
-			log.infoF!"[>> %s] It is invalid: %s"(requestUUID, ex);
+			log.infoF!"id=%s stage=invalid_identifier"(requestUUID);
 			socket.send(response.toString(JSONOptions.doNotEscapeSlashes));
 			return;
 		}
@@ -349,7 +370,7 @@ class AnisetteService {
 			GC.collect();
 		}
 		scope ADI adi = makeGarbageCollectedADI(libraryPath);
-		auto tmpProvisioningPath = provisioningPath.buildPath(identifier);
+		auto tmpProvisioningPath = provisioningPath.buildPath(randomUUID().toString());
 		file.mkdirRecurse(tmpProvisioningPath);
 		adi.provisioningPath = tmpProvisioningPath;
 		scope(exit) {
@@ -382,7 +403,7 @@ class AnisetteService {
 
 			stage = "deriving_cpim";
 			string spim = res["spim"].str();
-			log.infoF!"[<< %s] Received SPIM."(requestUUID);
+			log.infoF!"id=%s stage=spim_received %s"(requestUUID, fieldShape(res, "spim"));
 			auto cpimAndCo = adi.startProvisioning(-2, Base64.decode(spim));
 			session = cpimAndCo.session;
 			scope(failure) adi.destroyProvisioning(session);
@@ -391,16 +412,16 @@ class AnisetteService {
 				"result": "GiveEndProvisioningData",
 				"cpim": Base64.encode(cpimAndCo.clientProvisioningIntermediateMetadata)
 			];
-			log.infoF!"[>> %s] Okay gimme ptm tk."(requestUUID);
+			log.infoF!"id=%s stage=cpim_sent %s"(requestUUID, fieldShape(response, "cpim"));
 
 			socket.send(response.toString(JSONOptions.doNotEscapeSlashes));
 			stage = "waiting_for_ptm_and_tk";
-		} catch (Exception ex) {
+		} catch (Exception) {
 			JSONValue error = [
 				"result": "StartProvisioningError",
-				"message": format!"%s (request id: %s)"(ex.msg, requestUUID)
+				"message": "Unable to process device provisioning data"
 			];
-			log.errorF!"[>> %s] anisette-v3 error: %s"(requestUUID, ex);
+			log.errorF!"id=%s stage=%s outcome=failed"(requestUUID, stage);
 			socket.send(error.toString());
 			return;
 		}
@@ -420,7 +441,7 @@ class AnisetteService {
 			stage = "finalizing_adi";
 			string ptm = res["ptm"].str();
 			string tk = res["tk"].str();
-			log.infoF!"[<< %s] Received PTM and TK."(requestUUID);
+			log.infoF!"id=%s stage=ptm_tk_received %s %s"(requestUUID, fieldShape(res, "ptm"), fieldShape(res, "tk"));
 
 			adi.endProvisioning(session, Base64.decode(ptm), Base64.decode(tk));
 
@@ -433,17 +454,17 @@ class AnisetteService {
 					cast(ubyte[]) file.read(adiPath)
 				)
 			];
-		} catch (Exception ex) {
+		} catch (Exception) {
 			JSONValue error = [
 				"result": "EndProvisioningError",
-				"message": format!"%s (request id: %s)"(ex.msg, requestUUID)
+				"message": "Unable to process device provisioning data"
 			];
-			log.errorF!"[>> %s] anisette-v3 error: %s"(requestUUID, ex);
+			log.errorF!"id=%s stage=%s outcome=failed"(requestUUID, stage);
 			socket.send(error.toString());
 			return;
 		}
 
-		log.infoF!"[>> %s] Okay all right here is your provisioning data."(requestUUID);
+		log.infoF!"id=%s stage=adi_sent %s"(requestUUID, fieldShape(response, "adi_pb"));
 		socket.send(response.toString(JSONOptions.doNotEscapeSlashes));
 		stage = "complete";
 	}
